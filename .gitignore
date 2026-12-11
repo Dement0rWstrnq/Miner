@@ -1,0 +1,33 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# --- Виртуальное окружение ---
+.venv/
+venv/
+env/
+
+# --- Секреты и локальные настройки ---
+.env
+*.env
+secrets.json
+
+# --- Кэш бэктеста (генерируется, можно удалять) ---
+backtest_cache/
+
+# --- Логи ---
+*.log
+
+# --- Остаток старой SQLite-БД (кодом не используется) ---
+bot_data.db
+
+# --- IDE / OS ---
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
