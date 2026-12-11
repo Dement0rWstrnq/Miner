@@ -29,6 +29,9 @@
 idna, itsdangerous, Jinja2, MarkupSafe, packaging, pycryptodome,
 requests, urllib3, Werkzeug.
 
+График на веб-панели: **lightweight-charts 4.2.0** подключается в браузере с
+CDN (unpkg), это не pip-зависимость и в `requirements.txt` не входит.
+
 Запуск Python из окружения:
 `& 'f:\Project\Miner-main\Project\.venv\Scripts\python.exe' <script.py>`
 
@@ -36,7 +39,8 @@ requests, urllib3, Werkzeug.
 
 ```
 Project/
-├── main.py             # CLI-запуск бота + приватный WebSocket (order_stream)
+├── main.py             # CLI-запуск бота + приватный WebSocket (order_stream),
+│                       #   контур задаётся BYBIT_DEMO=1 (демо-сайт Bybit)
 ├── app.py              # Flask-приложение (порт 5000), регистрирует web_blueprint
 ├── database.py         # Слой MongoDB: trades / active_grid / system_status
 ├── backtest_engine.py  # Офлайн-бэктест на исторических свечах Bybit (мок биржи + in-memory БД)
@@ -49,9 +53,9 @@ Project/
 │   ├── cycles.py       # BotCycles: recover_state_from_exchange (Подсейв), start_new_cycle
 │   └── websocket.py    # BotWebSocket: обработка событий исполнения ордеров
 ├── web/
-│   ├── routes.py       # Flask Blueprint: /, /start, /stop, /status + STATE
+│   ├── routes.py       # Flask Blueprint: /, /start, /stop, /status, /klines + STATE
 │   └── background.py   # run_bot_in_background (цикл) + run_single_audit (тик аудита)
-├── templates/index.html# Одностраничная панель (AJAX-опрос /status раз в секунду)
+├── templates/index.html# Панель: AJAX-опрос /status (1 сек) + график свечей с ордерами
 ├── backtest_cache/     # Кэш скачанных свечей бэктеста (генерируется, можно удалять)
 └── bot_data.db         # ОСТАТОК старой SQLite-БД (уже НЕ используется)
 ```
@@ -71,10 +75,12 @@ Project/
 `MartingaleGridBot` — это класс, собранный из четырёх миксинов
 множественным наследованием (`bot/__init__.py`). Порядок миксинов важен.
 
-- **BotCore** (`core.py`) — конструктор, HTTP-сессия Bybit (`demo=True`,
+- **BotCore** (`core.py`) — конструктор, HTTP-сессия Bybit (`demo=<флаг>`,
   `recv_window=60000`), загрузка спецификаций пары (`_load_symbol_rules`),
-  `round_price`, `round_qty`, `get_market_price`, `get_wallet_balance_usdt`.
-  Хранит: `symbol`, `testnet`, `total_balance`, `is_cycle_active`,
+  `round_price`, `round_qty`, `get_market_price`, `get_wallet_balance_usdt`,
+  `verify_api_credentials` (проверка доступа к API до торговли) и
+  `environment_label` (имя контура для логов и статуса).
+  Хранит: `symbol`, `testnet`, `demo`, `total_balance`, `is_cycle_active`,
   `active_sell_orders`, `next_buy_order_id`, `start_price`,
   `current_buy_budget`, `total_profit`, `order_purchase_prices`,
   `price_scale`, `qty_scale`, `min_qty`, `min_notional`.
@@ -83,7 +89,10 @@ Project/
   MongoDB), `cancel_all_orders` (чистит биржу и активную сетку в БД).
 - **BotCycles** (`cycles.py`) — `recover_state_from_exchange` («Подсейв»:
   синхронизация БД ↔ открытые ордера биржи при рестарте),
-  `start_new_cycle` (первая рыночная покупка + сетка продаж + страховка).
+  `start_new_cycle` (первая рыночная покупка + сетка продаж + страховка)
+  возвращает `True/False`: удалось ли начать цикл. Паузы между повторами
+  делает вызывающий код (фоновый поток/`main.py`), внутри `start_new_cycle`
+  `time.sleep` быть не должно — иначе поток аудита и `/stop` блокируются.
 - **BotWebSocket** (`websocket.py`) — `handle_ws_message`: реакция на
   `Filled`/`PartiallyFilled`/`Cancelled` от order-стрима, выставление
   тейк-профитов, сдвиг мартингейл-сетки, фиксация профита.
@@ -131,23 +140,50 @@ Project/
 - Маршруты (`routes.py`):
   - `GET /` — рендер `index.html` (статус, баланс, профит, список пар).
   - `POST /start` — приём `api_key`, `api_secret`, `symbol`,
-    `total_balance`; запуск фонового потока `run_bot_in_background`.
+    `total_balance`, `demo_mode` (чекбокс «Контур Bybit»); запуск фонового
+    потока `run_bot_in_background`.
   - `POST /stop` — запись статуса «Остановлен 🛑» в Mongo.
   - `GET /status` — JSON со статусом, балансом, профитом, историей сделок
-    и активной сеткой.
+    и активной сеткой. В каждой сделке есть `ts` (epoch-секунды UTC) — для
+    маркеров на графике.
+  - `GET /klines?symbol=&interval=&limit=` — публичные свечи Bybit (без
+    API-ключей) + тикер (`last_price`, `change_24h_pct`) для графика.
+    Интервал — только из `ALLOWED_INTERVALS` (белый список), `limit`
+    зажимается в `[10, 1000]`. Ответ кэшируется в памяти на
+    `KLINE_CACHE_TTL` сек, чтобы частый опрос панели не упирался в
+    rate-limit публичного API. При сетевом сбое отдаётся пустой `candles`
+    (исключение наружу не выбрасывается).
 - `STATE` (в `routes.py`) — разделяемый словарь между Flask и потоком
   бота: `instance`, `thread`, `status`, `selected_symbol`,
-  `gui_user_capital`, `clean_profit`.
+  `gui_user_capital`, `clean_profit`, `stop_requested`, `demo_mode`
+  (контур торговли: боевой счёт или демо-контур Bybit).
 - Межпроцессная/межпоточная синхронизация — через MongoDB
   (`system_status`), а не через разделяемую память.
 - **Резервный аудит** (`background.py`): раз в секунду сверяет открытые
   ордера биржи со слепком в Mongo; если ордер исчез с биржи — считает его
   исполненным (`check_and_fix_executed_order`), выставляет тейк-профит /
-  сдвигает сетку. Это страховка на случай падения WebSocket. Тело одного
-  тика вынесено в `run_single_audit(bot)` — его же переиспользует бэктест,
-  чтобы правила A/B и сторож существовали в одном месте.
+  сдвигает сетку.
+- **Честный статус**: `run_bot_in_background` перед торговлей вызывает
+  `bot.verify_api_credentials()` и пишет статус «Работает 🟢» **только**
+  если цикл реально стартовал (`start_new_cycle` → `True`). При ошибке
+  ключа/контура или невыставленном стартовом ордере в Mongo уходит статус
+  «Ошибка: ... 🔴» и поток завершается (или повторяет старт с паузой
+  `START_RETRY_DELAY`). Не возвращать безусловную запись «Работает» —
+  панель начнёт врать, как это было при ErrCode 10003.
+  Тело одного тика аудита вынесено в `run_single_audit(bot)` — его же
+  переиспользует бэктест, чтобы правила A/B и сторож существовали в одном
+  месте.
 - Фронтенд — ванильный JS без фреймворков; опрос `/status` каждую секунду,
   API-ключи кэшируются в `localStorage`.
+- **График цены** (`index.html`): библиотека TradingView Lightweight Charts
+  **4.2.0** подключается с CDN unpkg (в v5 другой API маркеров — версию не
+  менять без правки кода). Свечи опрашиваются из `/klines` раз в 4 сек
+  (`series.update` для текущего бара, `setData` при смене таймфрейма или
+  пары), таймфреймы 1м…1д, режим «Свечи/Линия». Наши ордера рисуются как
+  `createPriceLine` (зелёные BUY / красные SELL; клик по строке таблицы
+  подсвечивает цену жёлтым), исполненные сделки — маркеры `setMarkers` по
+  истории Mongo. Если CDN недоступен, в контейнер выводится предупреждение,
+  остальная панель продолжает работать.
 
 ## 8. Конвенции кодирования
 
@@ -171,9 +207,10 @@ Project/
 
 ## 9. Известные проблемы и подводные камни (учитывать при работе)
 
-1. **Секреты.** `main.py` содержит захардкоженные боевые API-ключи
-   (`API_KEY`, `API_SECRET`). Не коммитить и не дублировать; выносить в
-   переменные окружения.
+1. **Секреты.** `main.py` читает ключи только из переменных окружения
+   (`BYBIT_API_KEY` / `BYBIT_API_SECRET`) — захардкоженных ключей в коде
+   быть не должно. В веб-панели ключи вводятся в форме и кэшируются в
+   `localStorage` браузера.
 2. **Бэктест (переписан).** Старый `backtest_engine.py` был сломан (вызывал
    несуществующую `database.init_db()`, крутил синтетику и трогал боевую
    Mongo). Новый: реальные свечи Bybit (кэш в `backtest_cache/`), in-memory
@@ -190,10 +227,11 @@ Project/
    эти два правила, а не «одно значение».
 5. **Устаревшее API.** `database.py` использует `datetime.utcnow()`
    (deprecated в новых Python) и импортирует неиспользуемый `UpdateOne`.
-6. **Рекурсия циклов.** `start_new_cycle` при сбое первого ордера
-   перезапускается через `time.sleep(10)`; в `websocket.py` при отказе
-   Sell-ордера шаг блокируется (`continue`), чтобы избежать рекурсии —
-   сохранять эту защиту.
+6. **Рекурсия циклов (устранено).** `start_new_cycle` больше не спит и не
+   перезапускает себя: при сбое первого ордера он возвращает `False`, а
+   паузу и повтор делает вызывающий код (`web/background.py`,
+   `main.py`). В `websocket.py` при отказе Sell-ордера шаг блокируется
+   (`continue`), чтобы избежать рекурсии — сохранять эту защиту.
 7. **`get_market_price` не в try/except** — сетевой сбой может бросить
    исключение наверх.
 8. **`purchase_price` Тейк-Профита (устранено).** В `websocket.py` при
@@ -206,6 +244,19 @@ Project/
    растёт ×1.2 и в какой-то момент превышает остаток USDT — биржа отклоняет
    ордер и защитный BUY пропадает. Бэктест показывает это строкой
    «Виртуальная биржа отклоняла ордера». Проектное ограничение стратегии.
+10. **Контур торговли и «ложное Работает» (устранено).** Ранее `core.py`
+    жёстко открывал сессию с `demo=True`, то есть все ордера уходили на
+    `https://api-demo.bybit.com` (демо-контур Bybit). Ключи боевого
+    аккаунта там недействительны: каждый `place_order` возвращал
+    `ErrCode 10003 «API key is invalid»`, а на реальном счёте не
+    появлялось ни одного ордера. При этом `run_bot_in_background` писал
+    статус «Работает 🟢» безусловно, поэтому панель показывала работу
+    при пустой сетке. Сейчас: `demo` — параметр BotCore (по умолчанию
+    `False` — боевой рынок), на панели есть чекбокс «Контур Bybit»,
+    в `main.py` — переменная `BYBIT_DEMO=1`, а до торговли вызывается
+    `verify_api_credentials()`. **Демо-режим требует ОТДЕЛЬНЫХ ключей,
+    созданных в демо-аккаунте**; при несовпадении ключа и контура панель
+    сразу показывает «Ошибка: ключ не подходит для контура ... 🔴».
 
 ## 10. Рабочий процесс и проверки
 
@@ -216,6 +267,9 @@ Project/
 - Бэктест: `python backtest_engine.py` (год, ETHUSDT, часовые свечи).
   Полезные режимы: `--days 30 --interval 15`, `--drop-ws 0.3` (проверка
   резервного аудита), `--synthetic` (без сети), `--verbose`.
+- Если панель показывает «Работает», а ордеров на бирже нет — сначала
+  смотреть контур: строка `ErrCode 10003` в консоли/логе Flask значит, что
+  ключ не подходит выбранному контуру (боевой счёт или демо Bybit).
 - Запускать интерпретатор строго из `.venv`.
 - Стиль правок: минимальные точечные изменения, сохранение существующего
   форматирования (4 пробела, одинарные/двойные кавычки как в файле).

@@ -7,15 +7,22 @@ from pybit.unified_trading import HTTP
 logger = logging.getLogger("MartingaleWSBot")
 
 class BotCore:
-    def __init__(self, api_key, api_secret, symbol="BTCUSDT", testnet=False):
+    def __init__(self, api_key, api_secret, symbol="BTCUSDT", testnet=False, demo=False):
         self.symbol = symbol.upper()
         self.testnet = testnet
+        # ВАЖНО: demo прокидывается в HTTP-сессию явно.
+        #   demo=False -> https://api.bybit.com       (боевой аккаунт, боевые ключи)
+        #   demo=True  -> https://api-demo.bybit.com  (демо-контур Bybit, НУЖНЫ ОТДЕЛЬНЫЕ
+        #                 ключи, созданные в демо-аккаунте)
+        # Если перепутать контур и ключи, биржа отвечает ErrCode 10003 «API key is invalid»
+        # на каждый place_order — ордера в боевом аккаунте не появятся.
+        self.demo = bool(demo)
         self.session = HTTP(
             testnet=self.testnet,
             api_key=api_key,
             api_secret=api_secret,
             recv_window=60000,
-            demo=True
+            demo=self.demo
         )
         self.total_balance = 0.0
         self.is_cycle_active = False
@@ -41,6 +48,29 @@ class BotCore:
         self.min_notional = 1.0
 
         self._load_symbol_rules()
+
+    @property
+    def environment_label(self):
+        """Человекочитаемое имя торгового контура (для логов и статуса панели)."""
+        if self.testnet:
+            return "TESTNET"
+        return "ДЕМО (demo trading)" if self.demo else "РЕАЛЬНЫЙ (mainnet)"
+
+    def verify_api_credentials(self):
+        """
+        Проверка доступа к API Bybit ДО начала торговли: ключ/секрет должны
+        подходить выбранному контуру (боевой или демо).
+
+        Возвращает (True, "") при успехе либо (False, текст ошибки).
+        Без этой проверки бот «молча» работал бы: панель показывала «Работает»,
+        а биржа отклоняла каждый ордер (например ErrCode 10003).
+        """
+        try:
+            self.session.get_wallet_balance(accountType="UNIFIED", coin="USDT")
+            logger.info(f"✅ Проверка API Bybit пройдена. Контур: {self.environment_label}.")
+            return True, ""
+        except Exception as e:
+            return False, str(e)
 
     def _load_symbol_rules(self):
         try:

@@ -127,7 +127,15 @@ class BotCycles:
             return None
 
     def start_new_cycle(self, calculated_balance=10000.0):
-        logger.info("=== Запуск нового торгового цикла ===")
+        """
+        Старт нового торгового цикла: первая рыночная покупка + сетка продаж + страховка.
+
+        Возвращает True, если цикл реально начат (стартовый ордер выставлен),
+        и False, если стартовую покупку выставить не удалось. Паузу между
+        повторными попытками делает вызывающий код (фоновый поток/main.py),
+        чтобы не блокировать поток аудита и корректно реагировать на /stop.
+        """
+        logger.info(f"=== Запуск нового торгового цикла ({self.environment_label}) ===")
         self.cancel_all_orders()
         self.active_sell_orders = []
         self.next_buy_order_id = None
@@ -140,8 +148,7 @@ class BotCycles:
         approx_price = self.get_market_price()
         if not approx_price or approx_price <= 0:
             logger.error("❌ Не удалось получить рыночную цену для старта цикла. Повтор попытки позже.")
-            time.sleep(10)
-            return
+            return False
 
         first_buy_budget = self.total_balance * 0.20
         market_buy_amount = round(first_buy_budget, self.price_scale)
@@ -153,8 +160,7 @@ class BotCycles:
         )
         if not market_order_id:
             logger.error("❌ Не удалось выставить стартовую рыночную покупку. Повтор попытки позже.")
-            time.sleep(10)
-            return
+            return False
             
         time.sleep(1)
         actual_qty = 0.0
@@ -212,3 +218,4 @@ class BotCycles:
 
         self.start_time = time.time()  # Фиксируем точное время старта
         self.is_cycle_active = True
+        return True

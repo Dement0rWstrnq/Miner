@@ -3,6 +3,9 @@
 <head>
     <meta charset="UTF-8">
     <title>Панель управления Bybit Мартингейл Ботом</title>
+    <!-- Библиотека графиков TradingView Lightweight Charts (как на бирже).
+         Версия зафиксирована: в v5 изменился API маркеров (createSeriesMarkers). -->
+    <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
     <style>
         body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; margin: 30px; background-color: #f9f9f9; color: #333; }
         .container { max-width: 1200px; margin: 0 auto; }
@@ -30,6 +33,21 @@
         .monospace { font-family: 'Courier New', Courier, monospace; font-size: 12px; }
         .side-buy { color: #2ecc71; font-weight: bold; }
         .side-sell { color: #e74c3c; font-weight: bold; }
+        .chart-header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 12px; }
+        .chart-title { margin: 0; }
+        .chart-symbol { color: #888; font-weight: 600; font-size: 14px; }
+        .chart-price { font-size: 22px; font-weight: bold; color: #333; }
+        .chart-change { font-size: 14px; font-weight: 600; margin-left: 8px; }
+        .chart-change-up { color: #2ecc71; }
+        .chart-change-down { color: #e74c3c; }
+        .tf-group { display: flex; gap: 6px; flex-wrap: wrap; }
+        .tf-btn { background: #f1f3f5; border: 1px solid #dfe3e8; border-radius: 4px; padding: 6px 10px; cursor: pointer; font-size: 12px; font-weight: 600; color: #555; }
+        .tf-btn:hover { background: #e7ebef; }
+        .tf-btn.active { background: #3498db; border-color: #3498db; color: #fff; }
+        #chart-container { width: 100%; height: 420px; background: #222; border-radius: 6px; overflow: hidden; }
+        .chart-error { color: #e74c3c; padding: 20px; font-weight: 600; }
+        .order-row { cursor: pointer; }
+        .order-row:hover { background: #f0f6ff; }
     </style>
 </head>
 <body>
@@ -65,6 +83,16 @@
                     <label>Капитал торговли (USDT)</label>
                     <input type="number" id="total_balance" name="total_balance" value="100.00" step="0.01" required>
                 </div>
+                <div class="form-group">
+                    <label>Контур Bybit</label>
+                    <!-- Галочка = демо-контур Bybit (api-demo.bybit.com). Требует
+                         ОТДЕЛЬНЫЕ ключи, созданные в демо-аккаунте: с ключами
+                         боевого счёта биржа отклонит каждый ордер (ErrCode 10003). -->
+                    <label style="display: flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 500; color: #333;">
+                        <input type="checkbox" id="demo_mode" name="demo_mode" value="1" style="width: auto;">
+                        🧪 Демо-режим (demo trading)
+                    </label>
+                </div>
             </div>
             <div class="btn-group">
                 <button type="button" class="btn btn-start" onclick="sendStartSignal()">ЗАПУСТИТЬ РОБОТА 🟢</button>
@@ -82,6 +110,28 @@
             <h3>📈 Накопленная чистая прибыль</h3>
             <div id="profit-text" class="profit-value">0.0000 USDT</div>
         </div>
+    </div>
+
+    <div class="card" style="margin-bottom: 20px;">
+        <div class="chart-header">
+            <div>
+                <h3 class="chart-title">📉 График цены и наши ордера <span id="chart-symbol" class="chart-symbol"></span></h3>
+                <div>
+                    <span id="chart-price" class="chart-price">--</span>
+                    <span id="chart-change" class="chart-change"></span>
+                </div>
+            </div>
+            <div class="tf-group" id="tf-group">
+                <button type="button" class="tf-btn active" data-interval="1">1м</button>
+                <button type="button" class="tf-btn" data-interval="5">5м</button>
+                <button type="button" class="tf-btn" data-interval="15">15м</button>
+                <button type="button" class="tf-btn" data-interval="60">1ч</button>
+                <button type="button" class="tf-btn" data-interval="240">4ч</button>
+                <button type="button" class="tf-btn" data-interval="D">1д</button>
+                <button type="button" class="tf-btn" id="chart-type-btn" title="Переключить тип графика">Свечи</button>
+            </div>
+        </div>
+        <div id="chart-container"></div>
     </div>
 
     <div class="card" style="margin-bottom: 20px;">
@@ -129,11 +179,280 @@
 </div>
 
 <script>
+    // ===================== ГРАФИК ЦЕНЫ И НАШИХ ОРДЕРОВ =====================
+    // Библиотека: TradingView Lightweight Charts 4.2.0 (CDN в <head>).
+    // График не зависит от состояния бота: свечи берутся из публичного API Bybit
+    // через /klines, а наши ордера и сделки - из /status (MongoDB).
+
+    var chartState = {
+        chart: null,
+        series: null,
+        priceLines: [],       // активные линии ордеров на графике
+        orderSignature: "",   // подпись набора ордеров (защита от мигания линий)
+        selectedPrice: null,  // цена ордера, подсвеченная кликом по таблице
+        lastOrders: [],       // последний слепок активной сетки из /status
+        tradesSignature: "",  // подпись истории сделок (защита от повторной отрисовки маркеров)
+        interval: "1",        // текущий таймфрейм
+        chartType: "candles", // candles | line
+        symbol: null,
+        candlesLoaded: false,
+        lastTime: null
+    };
+
+    // Сколько секунд в одном баре таймфрейма (нужно, чтобы понять «дыру» в данных).
+    function intervalSeconds(interval) {
+        var map = { "1": 60, "3": 180, "5": 300, "15": 900, "30": 1800, "60": 3600, "120": 7200,
+                    "240": 14400, "360": 21600, "720": 43200, "D": 86400, "W": 604800, "M": 2592000 };
+        return map[interval] || 60;
+    }
+
+    function intervalLabel(interval) {
+        var map = { "1": "1м", "3": "3м", "5": "5м", "15": "15м", "30": "30м", "60": "1ч", "120": "2ч",
+                    "240": "4ч", "360": "6ч", "720": "12ч", "D": "1д", "W": "1н", "M": "1М" };
+        return map[interval] || interval;
+    }
+
+    function bindChartControls() {
+        var buttons = document.querySelectorAll('#tf-group .tf-btn[data-interval]');
+        for (var i = 0; i < buttons.length; i++) {
+            buttons[i].addEventListener('click', function() {
+                var all = document.querySelectorAll('#tf-group .tf-btn[data-interval]');
+                for (var k = 0; k < all.length; k++) all[k].classList.remove('active');
+                this.classList.add('active');
+                chartState.interval = this.getAttribute('data-interval');
+                loadChartCandles(true);
+            });
+        }
+
+        var typeBtn = document.getElementById('chart-type-btn');
+        if (typeBtn) typeBtn.addEventListener('click', switchChartType);
+
+        // Смена пары в форме - перезагружаем график по новой монете.
+        var symbolEl = document.getElementById('symbol');
+        if (symbolEl) {
+            symbolEl.addEventListener('change', function() {
+                chartState.tradesSignature = "";
+                chartState.selectedPrice = null;
+                loadChartCandles(true);
+            });
+        }
+
+        // Клик по ордеру в таблице - подсветить его цену на графике.
+        var activeBody = document.getElementById('active-orders-body');
+        if (activeBody) {
+            activeBody.addEventListener('click', function(event) {
+                var row = event.target.closest ? event.target.closest('tr[data-price]') : null;
+                if (!row) return;
+                var price = row.getAttribute('data-price');
+                chartState.selectedPrice = (chartState.selectedPrice === price) ? null : price;
+                applyChartOrderLines(chartState.lastOrders);
+            });
+        }
+    }
+
+    // Линии наших ордеров на графике: зеленые - BUY, красные - SELL.
+    function applyChartOrderLines(orders) {
+        if (!chartState.chart || !chartState.series) return;
+        var list = orders || [];
+        var signature = chartState.selectedPrice + "||" + list.map(function(o) {
+            return o.side + '|' + o.price + '|' + o.qty;
+        }).sort().join(';');
+        // Перерисовываем только при реальном изменении набора, иначе график мигает.
+        if (signature === chartState.orderSignature) return;
+        chartState.orderSignature = signature;
+
+        chartState.priceLines.forEach(function(line) { chartState.series.removePriceLine(line); });
+        chartState.priceLines = [];
+
+        list.forEach(function(o) {
+            var price = parseFloat(o.price);
+            if (!price || price <= 0) return;
+            var isBuy = o.side === 'Buy';
+            chartState.priceLines.push(chartState.series.createPriceLine({
+                price: price,
+                color: isBuy ? '#2ecc71' : '#e74c3c',
+                lineWidth: 1,
+                lineStyle: LightweightCharts.LineStyle.Dashed,
+                axisLabelVisible: true,
+                title: (isBuy ? '🟢 BUY ' : '🔴 SELL ') + price
+            }));
+        });
+
+        // Ордер, подсвеченный кликом по таблице (жёлтая сплошная линия).
+        if (chartState.selectedPrice) {
+            chartState.priceLines.push(chartState.series.createPriceLine({
+                price: parseFloat(chartState.selectedPrice),
+                color: '#f1c40f',
+                lineWidth: 2,
+                lineStyle: LightweightCharts.LineStyle.Solid,
+                axisLabelVisible: true,
+                title: '👁 ' + chartState.selectedPrice
+            }));
+        }
+    }
+
+    // Маркеры исполненных сделок из истории Mongo (t.ts - epoch-секунды UTC).
+    function applyChartTradeMarkers(trades) {
+        if (!chartState.chart || !chartState.series || !chartState.candlesLoaded) return;
+        var list = trades || [];
+        var signature = list.map(function(t) { return t.order_id + ':' + t.ts; }).join(',');
+        if (signature === chartState.tradesSignature) return;
+        chartState.tradesSignature = signature;
+
+        var markers = [];
+        list.forEach(function(t) {
+            if (!t.ts) return;
+            var isSell = t.side === 'Sell';
+            markers.push({
+                time: t.ts,
+                position: isSell ? 'aboveBar' : 'belowBar',
+                color: isSell ? '#e74c3c' : '#2ecc71',
+                shape: isSell ? 'arrowDown' : 'arrowUp',
+                text: (isSell ? 'TP +' : 'BUY ') + Number(t.profit || 0).toFixed(4)
+            });
+        });
+        markers.sort(function(a, b) { return a.time - b.time; });
+        chartState.series.setMarkers(markers);
+    }
+
+    function currentChartSymbol() {
+        var el = document.getElementById('symbol');
+        var value = el && el.value ? el.value.trim().toUpperCase() : "";
+        return value || "BTCUSDT";
+    }
+
+    function loadChartCandles(fullReload) {
+        if (!chartState.chart || !chartState.series) return;
+        var symbol = currentChartSymbol();
+        chartState.symbol = symbol;
+
+        var label = document.getElementById('chart-symbol');
+        if (label) label.innerText = symbol + " · " + intervalLabel(chartState.interval);
+
+        fetch('/klines?symbol=' + encodeURIComponent(symbol) + '&interval=' + chartState.interval + '&limit=300')
+            .then(function(res) { return res.json(); })
+            .then(function(data) {
+                if (!data || !data.candles || data.candles.length === 0) return;
+
+                var last = data.candles[data.candles.length - 1];
+                var needFull = fullReload || !chartState.candlesLoaded || chartState.lastTime === null ||
+                               (last.time - chartState.lastTime) > (intervalSeconds(chartState.interval) * 2);
+
+                if (needFull) {
+                    chartState.series.setData(data.candles.map(toSeriesPoint));
+                    chartState.chart.timeScale().fitContent();
+                } else {
+                    // Обновляем только текущий бар - так не сбрасывается зум пользователя.
+                    chartState.series.update(toSeriesPoint(last));
+                }
+                chartState.candlesLoaded = true;
+                chartState.lastTime = last.time;
+                renderChartHeader(data);
+                // Ордера могли ещё не прийти из /status - перерисуем по последнему слепку.
+                applyChartOrderLines(chartState.lastOrders);
+            })
+            .catch(function(err) { console.error("Ошибка загрузки свечей:", err); });
+    }
+
+    function renderChartHeader(data) {
+        var priceEl = document.getElementById('chart-price');
+        var changeEl = document.getElementById('chart-change');
+        if (!priceEl || !changeEl) return;
+        if (!data.last_price) {
+            priceEl.innerText = '--';
+            changeEl.innerText = '';
+            return;
+        }
+        priceEl.innerText = data.last_price;
+        var pct = data.change_24h_pct || 0;
+        changeEl.innerText = (pct >= 0 ? '+' : '') + pct.toFixed(2) + '% за 24ч';
+        changeEl.className = pct >= 0 ? 'chart-change chart-change-up' : 'chart-change chart-change-down';
+    }
+
+    function buildChartSeries() {
+        if (!chartState.chart) return;
+        if (chartState.chartType === 'line') {
+            chartState.series = chartState.chart.addLineSeries({
+                color: '#3498db', lineWidth: 2,
+                priceLineVisible: true, lastValueVisible: true
+            });
+        } else {
+            chartState.series = chartState.chart.addCandlestickSeries({
+                upColor: '#2ecc71', downColor: '#e74c3c',
+                borderUpColor: '#2ecc71', borderDownColor: '#e74c3c',
+                wickUpColor: '#2ecc71', wickDownColor: '#e74c3c',
+                priceLineVisible: true, lastValueVisible: true
+            });
+        }
+        chartState.priceLines = [];
+        chartState.orderSignature = "";
+        chartState.candlesLoaded = false;
+        chartState.lastTime = null;
+        // Новая серия пустая - маркеры сделок нужно нанести заново.
+        chartState.tradesSignature = "";
+    }
+
+    function toSeriesPoint(candle) {
+        if (chartState.chartType === 'line') return { time: candle.time, value: candle.close };
+        return candle;
+    }
+
+    function switchChartType() {
+        if (!chartState.chart || !chartState.series) return;
+        chartState.chart.removeSeries(chartState.series);
+        chartState.chartType = chartState.chartType === 'candles' ? 'line' : 'candles';
+        var btn = document.getElementById('chart-type-btn');
+        if (btn) btn.innerText = chartState.chartType === 'line' ? 'Линия' : 'Свечи';
+        buildChartSeries();
+        loadChartCandles(true);
+    }
+
+    function initChart() {
+        var container = document.getElementById('chart-container');
+        if (!container) return;
+
+        if (typeof LightweightCharts === "undefined") {
+            container.innerHTML = '<div class="chart-error">⚠️ Не удалось загрузить библиотеку графика (нужен доступ в интернет). Остальная панель работает как обычно.</div>';
+            return;
+        }
+
+        chartState.chart = LightweightCharts.createChart(container, {
+            layout: { background: { type: 'solid', color: '#222' }, textColor: '#dcdcdc' },
+            grid: { vertLines: { color: '#2f2f2f' }, horzLines: { color: '#2f2f2f' } },
+            rightPriceScale: { borderColor: '#444' },
+            timeScale: { borderColor: '#444', timeVisible: true, secondsVisible: false },
+            crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
+            localization: { locale: 'ru-RU' }
+        });
+        resizeChart(container);
+        // Адаптивная ширина: в v4 нет autoSize, поэтому используем ResizeObserver.
+        if (typeof ResizeObserver !== 'undefined') {
+            new ResizeObserver(function() { resizeChart(container); }).observe(container);
+        }
+        buildChartSeries();
+    }
+
+    function resizeChart(container) {
+        if (!chartState.chart) return;
+        chartState.chart.applyOptions({ width: container.clientWidth, height: container.clientHeight });
+    }
+
     document.addEventListener("DOMContentLoaded", function() {
         var savedKey = localStorage.getItem("bybit_api_key");
         var savedSecret = localStorage.getItem("bybit_api_secret");
         if (savedKey) document.getElementById("api_key").value = savedKey;
         if (savedSecret) document.getElementById("api_secret").value = savedSecret;
+        // Контур тоже запоминаем: у боевого и демо-аккаунтов РАЗНЫЕ API-ключи.
+        if (localStorage.getItem("bybit_demo_mode") === "1") {
+            document.getElementById("demo_mode").checked = true;
+        }
+
+        // График: инициализация, привязка контролов и первая загрузка свечей.
+        initChart();
+        bindChartControls();
+        loadChartCandles(true);
+        // Свечи обновляем реже, чем /status - уважаем rate-limit публичного API Bybit.
+        setInterval(function() { loadChartCandles(false); }, 4000);
     });
 
     function sendStartSignal() {
@@ -143,6 +462,7 @@
 
         localStorage.setItem("bybit_api_key", apiKey);
         localStorage.setItem("bybit_api_secret", apiSecret);
+        localStorage.setItem("bybit_demo_mode", document.getElementById("demo_mode").checked ? "1" : "0");
 
         var formData = new FormData(form);
         fetch('/start', { method: 'POST', body: formData })
@@ -192,7 +512,7 @@
                         for (var i = 0; i < data.active_orders.length; i++) {
                             var o = data.active_orders[i];
                             var sideClass = o.side === 'Buy' ? 'side-buy' : 'side-sell';
-                            html += '<tr>' +
+                            html += '<tr class="order-row" data-price="' + o.price + '" title="Показать цену ордера на графике">' +
                                 '<td class="monospace">' + o.order_id + '</td>' +
                                 '<td class="' + sideClass + '">' + o.side + '</td>' +
                                 '<td>' + o.price + '</td>' +
@@ -222,6 +542,11 @@
                         tbody.innerHTML = htmlTrades;
                     }
                 }
+
+                // Наши ордера и исполненные сделки прямо на графике.
+                chartState.lastOrders = data.active_orders || [];
+                applyChartOrderLines(chartState.lastOrders);
+                applyChartTradeMarkers(data.trades);
             })
             .catch(function(err) { console.error("Ошибка AJAX:", err); });
     }

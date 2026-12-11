@@ -25,6 +25,9 @@ python -m venv .venv
 $env:BYBIT_API_KEY="..."; $env:BYBIT_API_SECRET="..."; $env:BYBIT_SYMBOL="ETHUSDT"
 .\.venv\Scripts\python.exe main.py
 
+# Демо-контур Bybit (api-demo.bybit.com) — нужны ОТДЕЛЬНЫЕ демо-ключи
+$env:BYBIT_DEMO="1"; .\.venv\Scripts\python.exe main.py
+
 # Веб-панель управления: http://localhost:5000
 .\.venv\Scripts\python.exe app.py
 
@@ -34,6 +37,26 @@ $env:BYBIT_API_KEY="..."; $env:BYBIT_API_SECRET="..."; $env:BYBIT_SYMBOL="ETHUSD
 # Просмотр содержимого MongoDB
 .\.venv\Scripts\python.exe view_db.py
 ```
+
+## Контур торговли: боевой счёт или демо Bybit
+
+У Bybit **два независимых контура** с разными API-ключами:
+
+| Контур | Адрес API | Ключи |
+|---|---|---|
+| Боевой счёт (по умолчанию) | `https://api.bybit.com` | из основного аккаунта |
+| Демо-режим (demo trading) | `https://api-demo.bybit.com` | созданные в демо-аккаунте Bybit |
+
+Переключение:
+
+- **Веб-панель** — чекбокс «🧪 Демо-режим (demo trading)» в настройках запуска.
+- **CLI** — переменная окружения `BYBIT_DEMO=1`.
+
+Если передать ключ не из того контура, биржа отвечает `ErrCode 10003`
+(«API key is invalid») на каждый ордер, и на счёте ничего не появится. Поэтому
+перед торговлей бот вызывает `verify_api_credentials()`: при неверных ключах в
+статусе панели сразу появляется «Ошибка: ключ не подходит для контура ... 🔴»,
+а не ложное «Работает 🟢».
 
 ## Бэктест на исторических свечах
 
@@ -55,11 +78,11 @@ $env:BYBIT_API_KEY="..."; $env:BYBIT_API_SECRET="..."; $env:BYBIT_SYMBOL="ETHUSD
 
 | Слой / модуль | Роль |
 |---|---|
-| `bot/core.py` — **BotCore** | сессия Bybit HTTP (`demo=True`), спецификации пары, округления (`round_price` / `round_qty`), `get_market_price`, `get_wallet_balance_usdt` |
+| `bot/core.py` — **BotCore** | сессия Bybit HTTP (`demo=<флаг>`: `False` — `api.bybit.com`, `True` — `api-demo.bybit.com`), проверка ключа `verify_api_credentials`, спецификации пары, округления (`round_price` / `round_qty`), `get_market_price`, `get_wallet_balance_usdt` |
 | `bot/orders.py` — **BotOrders** | `place_order_safe` (дробление крупных ордеров, запись лимитников в Mongo), `cancel_all_orders` |
 | `bot/cycles.py` — **BotCycles** | `recover_state_from_exchange` («Подсейв»: синхронизация БД ↔ биржа при рестарте), `start_new_cycle`, `place_insurance_buy` |
 | `bot/websocket.py` — **BotWebSocket** | `handle_ws_message` — реакция на `Filled` / `PartiallyFilled` / `Cancelled` из order-stream |
-| `web/routes.py` | Flask Blueprint (`/`, `/start`, `/stop`, `/status`) + `STATE` |
+| `web/routes.py` | Flask Blueprint (`/`, `/start`, `/stop`, `/status`, `/klines`) + `STATE` |
 | `web/background.py` | `run_bot_in_background` (фоновый цикл) и `run_single_audit` (один тик резервного аудита) |
 | `database.py` | MongoDB: коллекции `trades`, `active_grid`, `system_status` |
 
@@ -75,6 +98,24 @@ $env:BYBIT_API_KEY="..."; $env:BYBIT_API_SECRET="..."; $env:BYBIT_SYMBOL="ETHUSD
   одном месте и не дублируются.
 - **Все ордера — через `place_order_safe`**, чтобы каждый лимитник попадал в
   Mongo `active_grid` и оставался согласованным со стаканом биржи.
+
+## График цены на веб-панели
+
+Над таблицей активной сетки панель рисует график, похожий на биржевой
+(TradingView **Lightweight Charts 4.2.0**, подключается с CDN в браузере):
+
+- **Свечи/цена** — публичный market-data Bybit через `GET /klines`
+  (API-ключи не нужны), опрос раз в 4 секунды, кэш на сервере 3 секунды.
+  Таймфреймы: 1м, 5м, 15м, 1ч, 4ч, 1д; режим «Свечи» или «Линия».
+- **Наши ордера** — горизонтальные линии на графике: 🟢 зелёные `BUY`,
+  🔴 красные `SELL` (данные из Mongo `active_grid` через `/status`).
+  Клик по строке в таблице активной сетки подсвечивает цену ордера жёлтым.
+- **Исполненные сделки** — маркеры из истории Mongo `trades` (стрелки над/под
+  баром с профитом), поле `ts` в `/status`.
+- В шапке карточки — текущая цена и изменение за 24 часа.
+
+График работает и при остановленном боте; если CDN недоступен, выводится
+предупреждение, а остальная панель продолжает работать.
 
 ## Торговая логика
 
@@ -97,9 +138,9 @@ bot/                 # ядро бота: миксины MartingaleGridBot
 │   ├── cycles.py    # BotCycles — Подсейв, start_new_cycle, страховка
 │   └── websocket.py # BotWebSocket — обработка order-stream
 web/
-│   ├── routes.py    # Flask Blueprint: /, /start, /stop, /status + STATE
+│   ├── routes.py    # Flask Blueprint: /, /start, /stop, /status, /klines + STATE
 │   └── background.py# фоновый цикл + run_single_audit (резервный аудит)
-templates/index.html # одностраничная веб-панель (AJAX-опрос /status)
+templates/index.html # панель: AJAX-опрос /status (1 сек) + график свечей с ордерами
 main.py              # CLI-запуск бота + приватный WebSocket
 app.py               # Flask-приложение (порт 5000)
 database.py          # слой MongoDB (trades / active_grid / system_status)

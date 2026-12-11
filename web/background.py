@@ -10,6 +10,9 @@ INSURANCE_RETRY_INTERVAL = 5.0
 # Грейс-период (сек) после старта цикла: аудит не трогает сетку, пока ордера встают на бирже.
 AUDIT_GRACE_PERIOD = 5.0
 
+# Пауза (сек) перед повторной попыткой старта цикла, если стартовый ордер не выставился.
+START_RETRY_DELAY = 10.0
+
 def run_single_audit(bot):
     """
     Один проход резервного аудита БЕЗ блокировок и БЕЗ задержек: вызывающий код
@@ -154,23 +157,48 @@ def run_single_audit(bot):
 
 def run_bot_in_background(api_key, api_secret, symbol, shared_state):
     try:
-        status_str = f"Запуск на паре {symbol}..."
+        # Контур торговли выбирает пользователь на панели: боевой счёт или
+        # демо-режим Bybit (у них РАЗНЫЕ ключи и разные адреса API).
+        demo_mode = bool(shared_state.get("demo_mode", False))
+        mode_label = "демо (demo trading)" if demo_mode else "реальный счёт"
+        status_str = f"Запуск на паре {symbol} ({mode_label})..."
         database.save_system_status(status_str, 0.0, symbol)
 
         from bot import MartingaleGridBot
-        bot = MartingaleGridBot(api_key=api_key, api_secret=api_secret, symbol=symbol, testnet=False)
+        bot = MartingaleGridBot(api_key=api_key, api_secret=api_secret, symbol=symbol,
+                                testnet=False, demo=demo_mode)
         shared_state["instance"] = bot
+
+        # Проверяем доступ к API ДО торговли: иначе бот «молча» крутил бы цикл,
+        # панель показывала бы «Работает», а биржа отклоняла бы каждый ордер
+        # (ErrCode 10003, если ключ боевого аккаунта передан в демо-контур и наоборот).
+        api_ok, api_error = bot.verify_api_credentials()
+        if not api_ok:
+            logger.error(f"❌ Нет доступа к API Bybit ({bot.environment_label}): {api_error}")
+            logger.error("   Проверьте, что API-ключ создан в том же контуре: боевой аккаунт "
+                         "(api.bybit.com) либо демо-аккаунт (api-demo.bybit.com).")
+            database.save_system_status(
+                f"Ошибка: ключ не подходит для контура {bot.environment_label} 🔴", 0.0, symbol)
+            return
 
         shared_state["clean_profit"] = database.get_total_profit(symbol)
         active_capital = shared_state["gui_user_capital"] + shared_state["clean_profit"]
 
         has_saved_state = bot.recover_state_from_exchange()
         if not has_saved_state:
-            bot.start_new_cycle(active_capital)
+            started = bot.start_new_cycle(active_capital)
         else:
             # При восстановлении капитал берём из настроек панели, иначе в
             # статусе и на веб-панели будет отображаться 0.
             bot.total_balance = active_capital
+            started = True
+
+        # Если стартовый ордер не встал — «Работает» не пишем, иначе панель
+        # врала бы: статус активен, а на бирже ни одного ордера.
+        if not started:
+            logger.error(f"❌ Цикл не начат: стартовый ордер на бирже не выставлен ({bot.environment_label}).")
+            database.save_system_status(f"Ошибка: не удалось начать цикл ({symbol}) 🔴", 0.0, symbol)
+            return
 
         status_str = f"Работает 🟢 (Пара: {symbol})"
         database.save_system_status(status_str, bot.total_balance, symbol)
@@ -186,17 +214,26 @@ def run_bot_in_background(api_key, api_secret, symbol, shared_state):
                 logger.info("🛑 Получен сигнал остановки. Фоновый поток бота завершён.")
                 break
 
-            # 2. Только теперь обновляем статус «Работает».
-            database.save_system_status(status_str, bot.total_balance, symbol)
-
-            # 3. Если цикл завершился сам (все продажи закрыты) — запускаем новый.
+            # 2. Если цикл завершился сам (все продажи закрыты) — запускаем новый.
+            #    Статус «Работает» пишем ТОЛЬКО после успешного старта цикла.
             if not bot.is_cycle_active:
                 with bot.lock:
                     bot.cancel_all_orders()
                     shared_state["clean_profit"] = database.get_total_profit(symbol)
-                    bot.start_new_cycle(shared_state["gui_user_capital"] + shared_state["clean_profit"])
+                    started = bot.start_new_cycle(shared_state["gui_user_capital"] + shared_state["clean_profit"])
                     bot.start_time = time.time()
+                if not started:
+                    logger.error(f"❌ Не удалось начать новый цикл ({symbol}). "
+                                 f"Повтор через {START_RETRY_DELAY:.0f} с.")
+                    database.save_system_status(
+                        f"Ошибка: не удалось начать цикл ({symbol}) 🔴", bot.total_balance, symbol)
+                    time.sleep(START_RETRY_DELAY)
+                    continue
+                database.save_system_status(status_str, bot.total_balance, symbol)
                 continue
+
+            # 3. Цикл реально активен — обновляем статус «Работает» с актуальным балансом.
+            database.save_system_status(status_str, bot.total_balance, symbol)
 
             # 4. Один проход аудита строго под блокировкой: общий код с офлайн-бэктестом,
             #    чтобы правила A/B и сторож существовали ровно в одном месте.

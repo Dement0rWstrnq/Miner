@@ -126,8 +126,19 @@ def get_active_grid(symbol):
         logger.error(f"Ошибка чтения сетки из Mongo: {e}")
         return []
 
+def _to_epoch_seconds(dt):
+    """Перевод datetime из Mongo в epoch-секунды UTC (для маркеров графика).
+    Старые документы могли писаться «наивным» временем - обрабатываем и это."""
+    try:
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp())
+    except Exception:
+        return 0
+
 def get_recent_trades(symbol, limit=50):
-    """Получить последние закрытые сделки по монете для Flask HTML таблицы."""
+    """Получить последние закрытые сделки по монете для Flask HTML таблицы.
+    Поле ts (epoch-секунды UTC) добавлено для маркеров сделок на графике."""
     try:
         cursor = trades_collection.find({"symbol": str(symbol).upper()}).sort("timestamp", -1).limit(limit)
         trades_list = []
@@ -140,7 +151,8 @@ def get_recent_trades(symbol, limit=50):
                 "qty": doc["qty"],
                 "fee": doc["fee"],
                 "profit": round(doc["profit"], 4),
-                "time": time_str
+                "time": time_str,
+                "ts": _to_epoch_seconds(doc["timestamp"])
             })
         return trades_list
     except Exception as e:
