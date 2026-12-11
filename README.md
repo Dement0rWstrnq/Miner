@@ -48,19 +48,81 @@ $env:BYBIT_API_KEY="..."; $env:BYBIT_API_SECRET="..."; $env:BYBIT_SYMBOL="ETHUSD
 подменяет MongoDB in-memory заглушкой (боевые данные не затрагиваются) и
 прокручивает через виртуальную биржу **реальный код бота**.
 
+## Архитектура
+
+`MartingaleGridBot` — один класс, собранный из четырёх миксинов множественным
+наследованием (`bot/__init__.py`), плюс веб-слой и слой БД.
+
+| Слой / модуль | Роль |
+|---|---|
+| `bot/core.py` — **BotCore** | сессия Bybit HTTP (`demo=True`), спецификации пары, округления (`round_price` / `round_qty`), `get_market_price`, `get_wallet_balance_usdt` |
+| `bot/orders.py` — **BotOrders** | `place_order_safe` (дробление крупных ордеров, запись лимитников в Mongo), `cancel_all_orders` |
+| `bot/cycles.py` — **BotCycles** | `recover_state_from_exchange` («Подсейв»: синхронизация БД ↔ биржа при рестарте), `start_new_cycle`, `place_insurance_buy` |
+| `bot/websocket.py` — **BotWebSocket** | `handle_ws_message` — реакция на `Filled` / `PartiallyFilled` / `Cancelled` из order-stream |
+| `web/routes.py` | Flask Blueprint (`/`, `/start`, `/stop`, `/status`) + `STATE` |
+| `web/background.py` | `run_bot_in_background` (фоновый цикл) и `run_single_audit` (один тик резервного аудита) |
+| `database.py` | MongoDB: коллекции `trades`, `active_grid`, `system_status` |
+
+Ключевые принципы:
+
+- **Общее состояние — MongoDB.** Flask и поток бота не делят память, а
+  синхронизируются через `system_status`. Важно: запускать `app.py` с
+  `use_reloader=False`, иначе поток бота продублируется.
+- **Резервный аудит.** Раз в секунду `run_single_audit` сверяет открытые ордера
+  биржи со слепком в Mongo; если ордер исчез — считает его исполненным и
+  выставляет тейк-профит / двигает сетку. Это страховка на случай падения
+  WebSocket. Тот же код переиспользует бэктест, поэтому правила A/B живут в
+  одном месте и не дублируются.
+- **Все ордера — через `place_order_safe`**, чтобы каждый лимитник попадал в
+  Mongo `active_grid` и оставался согласованным со стаканом биржи.
+
+## Торговая логика
+
+- Первая **рыночная** покупка — **20%** капитала цикла.
+- **Сетка продаж**: 4 уровня с шагом `start_price * (1 + 0.011 * i)` (+1.1%…+4.4%).
+- **Тейк-профит** после страховочной покупки: `exec_price * (1 + 0.011)`.
+- **Правило A** (сработала покупка, цена пошла вниз): следующий страховочный
+  BUY — на **0.9%** ниже цены исполненной покупки.
+- **Правило B** (сработала продажа, цена пошла вверх): BUY переставляется на
+  **1.5%** ниже ближайшей продажи и **только вверх**.
+- **Мартингейл**: объём следующей покупки ×**1.2**.
+- Комиссия спота Bybit в расчётах — **0.1%**. Первая страховка — **5%** капитала.
+
 ## Структура
 
 ```
-bot/          # ядро бота (миксины: core, orders, cycles, websocket)
-web/          # Flask Blueprint (routes) + фоновый цикл и резервный аудит (background)
-templates/    # одностраничная веб-панель
-main.py       # CLI-запуск бота
-app.py        # веб-панель
-database.py   # слой MongoDB
-backtest_engine.py  # офлайн-бэктест
+bot/                 # ядро бота: миксины MartingaleGridBot
+│   ├── core.py      # BotCore  — сессия, спецификации, округления, баланс
+│   ├── orders.py    # BotOrders — place_order_safe, cancel_all_orders
+│   ├── cycles.py    # BotCycles — Подсейв, start_new_cycle, страховка
+│   └── websocket.py # BotWebSocket — обработка order-stream
+web/
+│   ├── routes.py    # Flask Blueprint: /, /start, /stop, /status + STATE
+│   └── background.py# фоновый цикл + run_single_audit (резервный аудит)
+templates/index.html # одностраничная веб-панель (AJAX-опрос /status)
+main.py              # CLI-запуск бота + приватный WebSocket
+app.py               # Flask-приложение (порт 5000)
+database.py          # слой MongoDB (trades / active_grid / system_status)
+backtest_engine.py   # офлайн-бэктест (реальные свечи + мок биржи)
+test_bot.py          # smoke-тест ядра на моках
+view_db.py           # просмотр MongoDB в консоли
+backtest_cache/      # кэш скачанных свечей (генерируется, можно удалять)
+.clinerules          # правила и контекст проекта (читать перед правками)
 ```
 
-Подробные правила проекта и подводные камни — в `.clinerules`.
+## Правила проекта `.clinerules`
+
+Файл [`.clinerules`](.clinerules) — это контекст и правила проекта: соглашения
+кода, торговая логика и константы, схема MongoDB, описание слоёв, известные
+проблемы и подводные камни, а также рабочий процесс (тесты и бэктест). Он
+рассчитан в первую очередь на ИИ-агента и новых разработчиков и помогает
+держать проект консистентным при доработках.
+
+Перед правкой ядра бота стоит просмотреть:
+
+- §5 — торговая логика и константы;
+- §9 — известные проблемы и подводные камни;
+- §10 — рабочий процесс и проверки (`python test_bot.py`, бэктест).
 
 ## Секреты
 
