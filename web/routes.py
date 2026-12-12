@@ -118,8 +118,10 @@ def index():
 
 @web_blueprint.route('/start', methods=['POST'])
 def start_bot():
-    bot_status, _, _ = database.get_system_status()
-    if "Работает" in bot_status:
+    # Блокируем повторный запуск, только если поток бота РЕАЛЬНО жив.
+    # Статус в Mongo может остаться «Работает» после перезапуска контейнера,
+    # когда поток уже мёртв - тогда Start должен работать, а не блокироваться.
+    if STATE["thread"] and STATE["thread"].is_alive():
         return jsonify({"message": "Бот уже запущен в системе!"}), 400
         
     api_key = request.form.get('api_key')
