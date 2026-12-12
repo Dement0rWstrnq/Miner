@@ -20,10 +20,11 @@ REQUEST_TIMEOUT = 10
 _config = {"bot_token": "", "chat_id": ""}
 
 # Значения по умолчанию (если не заданы ни полями панели, ни переменными окружения).
-# ВНИМАНИЕ: бот-токен — секрет. В публичном репозитории он виден всем, кто имеет
-# доступ к исходникам; безопаснее держать его в .env (TELEGRAM_BOT_TOKEN).
-DEFAULT_BOT_TOKEN = "9291924557:AAF01z9u5FWr3tRfvtuA4LE2cZpig2-54js"
-DEFAULT_CHAT_ID = "@secretwork8"
+# Умышленно ПУСТЫЕ: токен — секрет, его нельзя хранить в коде и репозитории.
+# Задавайте реквизиты через .env (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID)
+# или полями панели. Пустые значения = уведомления выключены.
+DEFAULT_BOT_TOKEN = ""
+DEFAULT_CHAT_ID = ""
 
 
 def configure(bot_token, chat_id):
