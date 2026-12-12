@@ -23,7 +23,7 @@ _config = {"bot_token": "", "chat_id": ""}
 # ВНИМАНИЕ: бот-токен — секрет. В публичном репозитории он виден всем, кто имеет
 # доступ к исходникам; безопаснее держать его в .env (TELEGRAM_BOT_TOKEN).
 DEFAULT_BOT_TOKEN = "9291924557:AAF01z9u5FWr3tRfvtuA4LE2cZpig2-54js"
-DEFAULT_CHAT_ID = ""
+DEFAULT_CHAT_ID = "@secretwork8"
 
 
 def configure(bot_token, chat_id):
