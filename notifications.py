@@ -13,9 +13,17 @@ TELEGRAM_API_BASE = "https://api.telegram.org"
 # Таймаут HTTP-запроса к Telegram (сек): не даём сети подвесить поток.
 REQUEST_TIMEOUT = 10
 
-# Реквизиты Telegram. Задаются явно через configure() (веб-панель/CLI) либо
-# берутся из переменных окружения TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID.
+# Реквизиты Telegram. Разрешаются по приоритету:
+#   1) заданные явно через configure() (веб-панель / CLI);
+#   2) переменные окружения TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID;
+#   3) значения по умолчанию из кода (DEFAULT_*).
 _config = {"bot_token": "", "chat_id": ""}
+
+# Значения по умолчанию (если не заданы ни полями панели, ни переменными окружения).
+# ВНИМАНИЕ: бот-токен — секрет. В публичном репозитории он виден всем, кто имеет
+# доступ к исходникам; безопаснее держать его в .env (TELEGRAM_BOT_TOKEN).
+DEFAULT_BOT_TOKEN = "9291924557:AAF01z9u5FWr3tRfvtuA4LE2cZpig2-54js"
+DEFAULT_CHAT_ID = ""
 
 
 def configure(bot_token, chat_id):
@@ -30,9 +38,13 @@ def configure(bot_token, chat_id):
 
 
 def _resolve_config():
-    """Актуальные реквизиты: сначала заданные явно, иначе из переменных окружения."""
-    token = _config["bot_token"] or os.environ.get("TELEGRAM_BOT_TOKEN", "")
-    chat = _config["chat_id"] or os.environ.get("TELEGRAM_CHAT_ID", "")
+    """Актуальные реквизиты: поля панели/CLI -> переменные окружения -> значения по умолчанию."""
+    token = (_config["bot_token"]
+             or os.environ.get("TELEGRAM_BOT_TOKEN", "")
+             or DEFAULT_BOT_TOKEN)
+    chat = (_config["chat_id"]
+            or os.environ.get("TELEGRAM_CHAT_ID", "")
+            or DEFAULT_CHAT_ID)
     return str(token).strip(), str(chat).strip()
 
 
