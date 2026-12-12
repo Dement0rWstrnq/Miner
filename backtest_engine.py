@@ -22,6 +22,8 @@
     python backtest_engine.py --days 180 --interval 15
     python backtest_engine.py --drop-ws 0.3 --verbose    # проверить резервный аудит
     python backtest_engine.py --synthetic --days 30      # без сети (синтетика)
+    python backtest_engine.py --days 365 --capital 130 --monthly-deposit 100
+                                                         # сценарий «130 USDT + 100 USDT/мес»
 """
 
 import argparse
@@ -454,7 +456,8 @@ class BacktestRunner:
       5. проверяет согласованность сетки в «БД» и на «бирже».
     """
 
-    def __init__(self, exchange, bot, db, drop_ws_rate=0.0, seed=42, initial_capital=10000.0):
+    def __init__(self, exchange, bot, db, drop_ws_rate=0.0, seed=42,
+                 initial_capital=10000.0, monthly_deposit=0.0, deposit_every_days=30.0):
         from web.background import run_single_audit
         self._run_single_audit = run_single_audit
 
@@ -464,6 +467,18 @@ class BacktestRunner:
         self.drop_ws_rate = float(drop_ws_rate)
         self.rng = random.Random(seed)
         self.initial_capital = float(initial_capital)
+
+        # Модель регулярных пополнений кошелька: раз в deposit_every_days дней на
+        # виртуальный USDT-баланс зачисляется monthly_deposit. Бот увидит эти
+        # деньги только при старте следующего цикла (как в боевой логике с
+        # чтением баланса с кошелька), поэтому внутри активного цикла сетка и
+        # мартингейл не меняются.
+        self.monthly_deposit = max(float(monthly_deposit), 0.0)
+        self.deposit_every_days = max(float(deposit_every_days), 1.0)
+        self.deposit_every_ms = self.deposit_every_days * 86_400_000
+        self._next_deposit_ts = None
+        self.total_deposited = 0.0
+        self.deposit_count = 0
 
         # Статистика прогона.
         self.candles = 0
@@ -483,7 +498,7 @@ class BacktestRunner:
 
         # Считаем циклы и «пыль» базового актива, оставшуюся на старте каждого цикла.
         orig_start = self.bot.start_new_cycle
-        def wrapped_start(calculated_balance=10000.0):
+        def wrapped_start(calculated_balance=None):
             self.cycles += 1
             self.base_dust_samples.append(exchange.base_balance)
             return orig_start(calculated_balance)
@@ -494,6 +509,9 @@ class BacktestRunner:
 
     def process_candle(self, candle):
         self.candles += 1
+        # Пополнения зачисляем в виртуальный кошелёк до торговли этой свечи:
+        # дальше бот сможет использовать их только при старте нового цикла.
+        self._apply_deposit_if_due(candle["time"])
         self.exchange.current_price = candle["close"]
 
         # 1. Матчинг лимитных ордеров по диапазону свечи.
@@ -508,11 +526,33 @@ class BacktestRunner:
         # 4. Если цикл завершился (через WS или аудит) — запускаем новый.
         if not self.bot.is_cycle_active:
             balance = max(self.bot.get_wallet_balance_usdt(), 0.0) or self.initial_capital
+            logger.info(f"🔄 [Бэктест] Новый цикл на свече {_fmt_ts(candle['time'])}: "
+                        f"баланс кошелька {balance:.2f} USDT")
             self.bot.start_new_cycle(balance)
 
         # 5. Проверки консистентности.
         self._check_consistency(candle)
 
+
+    def _apply_deposit_if_due(self, candle_time_ms):
+        """
+        Пополнение виртуального USDT-баланса по расписанию (модель ежемесячных
+        взносов). Первое пополнение — через deposit_every_days после первой
+        свечи, дальше с тем же шагом. Бот подхватит деньги на старте следующего
+        цикла через get_wallet_balance_usdt(), как и в боевом режиме.
+        """
+        if self.monthly_deposit <= 0:
+            return
+        if self._next_deposit_ts is None:
+            self._next_deposit_ts = candle_time_ms + self.deposit_every_ms
+        while candle_time_ms >= self._next_deposit_ts:
+            self.exchange.quote_balance += self.monthly_deposit
+            self.total_deposited += self.monthly_deposit
+            self.deposit_count += 1
+            logger.info(f"💵 [Бэктест] Пополнение #{self.deposit_count}: "
+                        f"+{self.monthly_deposit:.2f} USDT "
+                        f"(баланс {self.exchange.quote_balance:.2f})")
+            self._next_deposit_ts += self.deposit_every_ms
 
     def _match_limit_orders(self, candle):
         """
@@ -600,6 +640,12 @@ def print_report(cfg, candles, runner, exchange, db):
     equity_change = final_equity - exchange.initial_equity
     equity_pct = equity_change / exchange.initial_equity * 100 if exchange.initial_equity else 0.0
 
+    # Доходность с учётом пополнений: считаем от ВСЕХ вложенных денег, иначе
+    # equity_pct (от стартового капитала) завышает результат при взносах.
+    invested = exchange.initial_equity + runner.total_deposited
+    result_to_invested = final_equity - invested
+    invested_pct = result_to_invested / invested * 100 if invested else 0.0
+
     ok = lambda cond: "✅" if cond else "❌"
     line = "=" * 64
 
@@ -610,6 +656,10 @@ def print_report(cfg, candles, runner, exchange, db):
     print(f" Период:                {_fmt_ts(first['time'])} → {_fmt_ts(last['time'])} (UTC)")
     print(f" Цена пары:             {first['open']:.2f} → {last['close']:.2f}  ({change:+.2f}%)")
     print(f" Стартовый капитал:     {exchange.initial_equity:.2f} USDT")
+    if runner.monthly_deposit > 0:
+        print(f" Пополнения:            {runner.monthly_deposit:.2f} USDT каждые "
+              f"{runner.deposit_every_days:.0f} дн. "
+              f"(всего {runner.deposit_count} = {runner.total_deposited:.2f} USDT)")
     mode = "синтетика" if cfg.synthetic else "история Bybit"
     if runner.drop_ws_rate > 0:
         mode += f", drop-WS {runner.drop_ws_rate:.0%}"
@@ -618,6 +668,10 @@ def print_report(cfg, candles, runner, exchange, db):
     print(f" Остаток USDT:          {exchange.quote_balance:.2f}")
     print(f" Остаток {base_coin:<4}:          {exchange.base_balance:.6f} (≈ {base_value:.2f} USDT)")
     print(f" Итоговый капитал:      {final_equity:.2f} USDT  ({equity_pct:+.2f}%)")
+    if runner.monthly_deposit > 0:
+        print(f" Вложено всего:         {invested:.2f} USDT "
+              f"(старт {exchange.initial_equity:.2f} + {runner.total_deposited:.2f})")
+        print(f" Результат к вложенному: {result_to_invested:+.2f} USDT  ({invested_pct:+.2f}%)")
     print(f" Чистая прибыль сделок: {total_profit:+.2f} USDT")
     print(f" Комиссии вирт. биржи:  {exchange.total_fees:.2f} USDT")
     print(" ── Торговля ──────────────────────────────────────────────────")
@@ -656,6 +710,10 @@ def parse_args(argv=None):
     p.add_argument("--interval", default="60", help="Интервал свечей Bybit: 1,5,15,30,60,240,D (по умолчанию 60).")
     p.add_argument("--days", type=int, default=365, help="Глубина истории в днях (по умолчанию 365).")
     p.add_argument("--capital", type=float, default=10000.0, help="Стартовый капитал в USDT.")
+    p.add_argument("--monthly-deposit", type=float, default=0.0,
+                   help="Сумма пополнения USDT по расписанию (0 — без пополнений).")
+    p.add_argument("--deposit-every-days", type=float, default=30.0,
+                   help="Период пополнений в днях (по умолчанию 30).")
     p.add_argument("--drop-ws", type=float, default=0.0,
                    help="Доля намеренно пропускаемых WS-событий (0..1) — проверка резервного аудита.")
     p.add_argument("--seed", type=int, default=42, help="Seed для синтетики и пропуска WS.")
@@ -697,7 +755,9 @@ def run_backtest(argv=None):
 
     # 4. Прогон.
     runner = BacktestRunner(exchange, trading_bot, db, drop_ws_rate=cfg.drop_ws,
-                            seed=cfg.seed, initial_capital=cfg.capital)
+                            seed=cfg.seed, initial_capital=cfg.capital,
+                            monthly_deposit=cfg.monthly_deposit,
+                            deposit_every_days=cfg.deposit_every_days)
     runner.start()
     print(f"🚀 Прогон {len(candles)} свечей {cfg.symbol}...")
     for i, candle in enumerate(candles, 1):

@@ -4,6 +4,7 @@ import time
 from flask import Blueprint, render_template, request, jsonify
 from pybit.unified_trading import HTTP
 import database
+import notifications
 from .background import run_bot_in_background
 
 logger = logging.getLogger("MartingaleWSBot")
@@ -18,9 +19,18 @@ STATE = {
     "gui_user_capital": 10000.0,
     "clean_profit": 0.0,
     "stop_requested": False,
+    # True — капитал цикла берётся с кошелька Bybit (по умолчанию), False —
+    # из поля «Капитал торговли» на панели (ручной режим).
+    "use_wallet_balance": True,
+    # Последний прочитанный свободный USDT-баланс кошелька (для панели, когда бот остановлен).
+    "last_wallet_balance": 0.0,
     # False — боевой счёт Bybit (api.bybit.com), True — демо-контур
     # (api-demo.bybit.com, нужны отдельные демо-ключи). Меняется чекбоксом на панели.
-    "demo_mode": False
+    "demo_mode": False,
+    # Реквизиты Telegram для уведомлений (поля панели). Пустые -> fallback на
+    # переменные окружения TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID.
+    "telegram_token": "",
+    "telegram_chat_id": ""
 }
 
 def get_all_bybit_spot_symbols():
@@ -100,8 +110,10 @@ def get_chart_klines(symbol, interval, limit):
 def index():
     bot_status, current_balance, symbol = database.get_system_status()
     clean_profit = database.get_total_profit(symbol)
+    display_balance = current_balance if current_balance > 0 else (
+        STATE["last_wallet_balance"] or STATE["gui_user_capital"])
     return render_template('index.html', status=bot_status, symbol=symbol, 
-                           balance=current_balance if current_balance > 0 else STATE["gui_user_capital"], 
+                           balance=display_balance, 
                            profit=clean_profit, symbols=get_all_bybit_spot_symbols())
 
 @web_blueprint.route('/start', methods=['POST'])
@@ -113,9 +125,23 @@ def start_bot():
     api_key = request.form.get('api_key')
     api_secret = request.form.get('api_secret')
     STATE["selected_symbol"] = request.form.get('symbol', 'BTCUSDT')
-    STATE["gui_user_capital"] = float(request.form.get('total_balance', 10000.0))
+    try:
+        STATE["gui_user_capital"] = float(request.form.get('total_balance', 0) or 0)
+    except (TypeError, ValueError):
+        STATE["gui_user_capital"] = 0.0
+
+    # Флаг «брать баланс с кошелька»: в форме hidden 0 + чекбокс 1.
+    # Если поля нет вовсе (старый клиент) — по умолчанию берём кошелёк.
+    wallet_flags = [str(v).lower() for v in request.form.getlist('use_wallet_balance')]
+    STATE["use_wallet_balance"] = ('1' in wallet_flags or 'on' in wallet_flags
+                                   or 'true' in wallet_flags) if wallet_flags else True
     # Чекбокс демо-режима: включён -> ключи и ордера идут в демо-контур Bybit.
     STATE["demo_mode"] = str(request.form.get('demo_mode', '')).lower() in ('1', 'on', 'true', 'yes')
+    # Реквизиты Telegram: заполненные поля панели включают уведомления в этом
+    # процессе (поток бота и Flask делят память). Пустые -> fallback на env.
+    STATE["telegram_token"] = str(request.form.get('telegram_token', '') or '').strip()
+    STATE["telegram_chat_id"] = str(request.form.get('telegram_chat_id', '') or '').strip()
+    notifications.configure(STATE["telegram_token"], STATE["telegram_chat_id"])
     # Сбрасываем флаг остановки, чтобы новый запуск не был убит остатком старого сигнала.
     STATE["stop_requested"] = False
 
@@ -130,6 +156,38 @@ def start_bot():
     )
     STATE["thread"].start()
     return jsonify({"message": "Сигнал на запуск отправлен!"})
+
+@web_blueprint.route('/balance', methods=['POST'])
+def get_wallet_balance():
+    """
+    USDT-баланс кошелька Bybit по введённым ключам — для кнопки «Узнать баланс».
+    Возвращает баланс, замороженную под ордера сумму и свободный остаток.
+    """
+    api_key = request.form.get('api_key', '')
+    api_secret = request.form.get('api_secret', '')
+    if not api_key or not api_secret:
+        return jsonify({"balance": 0.0, "free": 0.0, "locked": 0.0,
+                        "error": "Не заданы API-ключи Bybit"}), 400
+    demo_mode = str(request.form.get('demo_mode', '')).lower() in ('1', 'on', 'true', 'yes')
+    try:
+        session = HTTP(testnet=False, api_key=api_key, api_secret=api_secret,
+                       recv_window=60000, demo=demo_mode)
+        res = session.get_wallet_balance(accountType="UNIFIED", coin="USDT")
+        list_info = res.get("result", {}).get("list", [])
+        wallet = locked = 0.0
+        if list_info:
+            for c in list_info[0].get("coin", []):
+                if c.get("coin") == "USDT":
+                    wallet = float(c.get("walletBalance", 0.0) or 0.0)
+                    locked = float(c.get("locked", 0.0) or 0.0)
+                    break
+        free = max(wallet - locked, 0.0)
+        return jsonify({"balance": round(wallet, 2), "free": round(free, 2),
+                        "locked": round(locked, 2), "error": ""})
+    except Exception as e:
+        logger.error(f"❌ Не удалось получить баланс кошелька: {e}")
+        return jsonify({"balance": 0.0, "free": 0.0, "locked": 0.0,
+                        "error": str(e)}), 502
 
 @web_blueprint.route('/stop', methods=['POST'])
 def stop_bot():
@@ -174,7 +232,7 @@ def get_status():
     # Если бот остановлен и в базе нет монеты, берем ту, что выбрана в интерфейсе
     if "Остановлен" in bot_status:
         symbol = STATE["selected_symbol"]
-        current_balance = STATE["gui_user_capital"]
+        current_balance = STATE["last_wallet_balance"] or STATE["gui_user_capital"]
 
     # 2. Вытаскиваем все данные из Mongo строго по той монете, которую крутит бот
     clean_profit = database.get_total_profit(symbol)

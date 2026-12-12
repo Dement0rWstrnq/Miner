@@ -1,6 +1,7 @@
 import time
 import logging
 import database
+import notifications
 
 logger = logging.getLogger("MartingaleWSBot")
 
@@ -12,6 +13,42 @@ AUDIT_GRACE_PERIOD = 5.0
 
 # Пауза (сек) перед повторной попыткой старта цикла, если стартовый ордер не выставился.
 START_RETRY_DELAY = 10.0
+
+# Минимальный капитал цикла: 4 продажи по ~5% капитала должны проходить
+# минимальный ордер биржи (minOrderAmt). Иначе round_qty «дотянет» продажи до
+# минимума и сетка станет несбалансированной. Для ETHUSDT это ~100 USDT.
+MIN_CYCLE_NOTIONAL_FACTOR = 20
+
+
+def resolve_cycle_capital(bot, shared_state):
+    """
+    Капитал нового цикла: по умолчанию — свободный USDT с кошелька Bybit.
+    Если галочка «брать с кошелька» снята — капитал из настроек панели + профит.
+
+    Возвращает (капитал, человекочитаемый источник). При ошибке чтения
+    кошелька используется запасной вариант (панель), о чём пишется warning.
+    """
+    shared_state["clean_profit"] = database.get_total_profit(bot.symbol)
+
+    if shared_state.get("use_wallet_balance", True):
+        snapshot = bot.get_usdt_wallet_snapshot()
+        if snapshot is not None:
+            wallet, locked = snapshot
+            free = max(wallet - locked, 0.0)
+            shared_state["last_wallet_balance"] = free
+            logger.info(f"💰 USDT на кошельке: {wallet:.2f} (в ордерах {locked:.2f}, "
+                        f"свободно {free:.2f})")
+            return free, "кошелёк Bybit"
+        logger.warning("⚠️ Не удалось прочитать USDT-баланс кошелька — "
+                       "берём капитал из настроек панели.")
+
+    try:
+        panel_capital = float(shared_state.get("gui_user_capital", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        panel_capital = 0.0
+    capital = panel_capital + shared_state["clean_profit"]
+    return capital, "настройки панели + профит"
+
 
 def run_single_audit(bot):
     """
@@ -71,6 +108,12 @@ def run_single_audit(bot):
                 bot.total_balance += added_profit
                 sell_executed = True
 
+                # Уведомление в Telegram об исполнении продажи (асинхронно).
+                notifications.notify_sell_filled(
+                    bot, exec_price, mongo_order["qty"], added_profit,
+                    purchase_price=buy_price, source="резервный аудит"
+                )
+
                 if len(bot.active_sell_orders) == 0:
                     logger.info("🎯 Резервный аудит: Все продажи закрыты! Перезапуск цикла...")
                     bot.is_cycle_active = False
@@ -101,9 +144,14 @@ def run_single_audit(bot):
 
                 # 3. Сдвигаем сетку Мартингейла и ставим следующий страховочный BUY.
                 # Правило A: следующий BUY - на 0.9% ниже цены исполненной покупки.
-                bot.current_buy_budget *= 1.2
+                bot.current_buy_budget *= 1.1
                 bot.last_buy_price = exec_price
                 bot.place_insurance_buy()
+
+                # Уведомление в Telegram об исполнении покупки (асинхронно).
+                notifications.notify_buy_filled(
+                    bot, exec_price, exec_qty, source="резервный аудит"
+                )
 
     # Грейс-период: сразу после старта цикла сетку не трогаем.
     if time.time() - bot.start_time < AUDIT_GRACE_PERIOD:
@@ -181,15 +229,24 @@ def run_bot_in_background(api_key, api_secret, symbol, shared_state):
                 f"Ошибка: ключ не подходит для контура {bot.environment_label} 🔴", 0.0, symbol)
             return
 
-        shared_state["clean_profit"] = database.get_total_profit(symbol)
-        active_capital = shared_state["gui_user_capital"] + shared_state["clean_profit"]
+        active_capital, capital_source = resolve_cycle_capital(bot, shared_state)
+        logger.info(f"💰 Капитал цикла: {active_capital:.2f} USDT ({capital_source})")
 
         has_saved_state = bot.recover_state_from_exchange()
         if not has_saved_state:
+            # Минимальный капитал для новой сетки: иначе 4 продажи по ~5%
+            # не пройдут minOrderAmt и сетка будет несбалансированной.
+            min_cycle_capital = bot.min_notional * MIN_CYCLE_NOTIONAL_FACTOR
+            if active_capital < min_cycle_capital:
+                message = (f"Ошибка: недостаточно USDT ({active_capital:.2f} < "
+                           f"{min_cycle_capital:.2f}) 🔴")
+                logger.error(f"❌ {message}")
+                database.save_system_status(message, active_capital, symbol)
+                return
             started = bot.start_new_cycle(active_capital)
         else:
-            # При восстановлении капитал берём из настроек панели, иначе в
-            # статусе и на веб-панели будет отображаться 0.
+            # При восстановлении капитал берём из настроек панели/кошелька, иначе
+            # в статусе и на веб-панели будет отображаться 0.
             bot.total_balance = active_capital
             started = True
 
@@ -219,14 +276,26 @@ def run_bot_in_background(api_key, api_secret, symbol, shared_state):
             if not bot.is_cycle_active:
                 with bot.lock:
                     bot.cancel_all_orders()
-                    shared_state["clean_profit"] = database.get_total_profit(symbol)
-                    started = bot.start_new_cycle(shared_state["gui_user_capital"] + shared_state["clean_profit"])
-                    bot.start_time = time.time()
+                    cycle_capital, capital_source = resolve_cycle_capital(bot, shared_state)
+                    logger.info(f"💰 Капитал цикла: {cycle_capital:.2f} USDT ({capital_source})")
+                    min_cycle_capital = bot.min_notional * MIN_CYCLE_NOTIONAL_FACTOR
+                    cycle_error = ""
+                    if cycle_capital < min_cycle_capital:
+                        cycle_error = (f"Ошибка: недостаточно USDT ({cycle_capital:.2f} < "
+                                       f"{min_cycle_capital:.2f}) 🔴")
+                        started = False
+                    else:
+                        started = bot.start_new_cycle(cycle_capital)
+                        bot.start_time = time.time()
                 if not started:
-                    logger.error(f"❌ Не удалось начать новый цикл ({symbol}). "
-                                 f"Повтор через {START_RETRY_DELAY:.0f} с.")
-                    database.save_system_status(
-                        f"Ошибка: не удалось начать цикл ({symbol}) 🔴", bot.total_balance, symbol)
+                    if cycle_error:
+                        logger.error(f"❌ {cycle_error}")
+                        database.save_system_status(cycle_error, cycle_capital, symbol)
+                    else:
+                        logger.error(f"❌ Не удалось начать новый цикл ({symbol}). "
+                                     f"Повтор через {START_RETRY_DELAY:.0f} с.")
+                        database.save_system_status(
+                            f"Ошибка: не удалось начать цикл ({symbol}) 🔴", bot.total_balance, symbol)
                     time.sleep(START_RETRY_DELAY)
                     continue
                 database.save_system_status(status_str, bot.total_balance, symbol)

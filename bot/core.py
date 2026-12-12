@@ -33,6 +33,8 @@ class BotCore:
         self.total_profit = 0.0
         self.order_purchase_prices = {}
         self.start_time = 0.0
+        # Число запущенных торговых циклов (для уведомлений: запуск vs перезапуск).
+        self.cycle_count = 0
 
         # Дополнительные поля для надёжности страховочного BUY и синхронизации потоков.
         self.last_buy_price = 0.0           # цена последней исполненной покупки (Правило A)
@@ -90,19 +92,40 @@ class BotCore:
         except Exception as e:
             logger.error(f"Ошибка загрузки спецификации рынка: {e}.")
 
-    def get_wallet_balance_usdt(self):
+    def get_usdt_wallet_snapshot(self):
+        """
+        Снимок USDT-баланса UNIFIED-аккаунта: (walletBalance, locked).
+        locked — сумма, замороженная под открытые ордера (её нельзя тратить).
+        None — если запрос к бирже не удался, чтобы отличать ошибку от нуля.
+        """
         try:
             res = self.session.get_wallet_balance(accountType="UNIFIED", coin="USDT")
             list_info = res.get("result", {}).get("list", [])
             if list_info:
-                coins = list_info[0].get("coin", [])
-                for c in coins:
+                for c in list_info[0].get("coin", []):
                     if c.get("coin") == "USDT":
-                        return float(c.get("walletBalance", 0.0))
-            return 0.0
+                        wallet = float(c.get("walletBalance", 0.0) or 0.0)
+                        locked = float(c.get("locked", 0.0) or 0.0)
+                        return wallet, locked
+            return 0.0, 0.0
         except Exception as e:
             logger.error(f"Не удалось получить баланс с биржи: {e}")
+            return None
+
+    def get_wallet_balance_usdt(self):
+        """USDT на кошельке (walletBalance). 0.0 при ошибке запроса."""
+        snapshot = self.get_usdt_wallet_snapshot()
+        if snapshot is None:
             return 0.0
+        return snapshot[0]
+
+    def get_free_wallet_balance_usdt(self):
+        """Свободный USDT для новых ордеров: walletBalance − locked. 0.0 при ошибке."""
+        snapshot = self.get_usdt_wallet_snapshot()
+        if snapshot is None:
+            return 0.0
+        wallet, locked = snapshot
+        return max(wallet - locked, 0.0)
 
     def get_market_price(self):
         """Получение последней цены пары с защитой от сетевых сбоев (retry)."""

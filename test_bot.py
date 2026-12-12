@@ -1,7 +1,13 @@
 import logging
 import time
 import uuid
+from backtest_engine import install_in_memory_database
+
+# Smoke-тест должен идти без сети и без MongoDB: подменяем слой БД
+# in-memory заглушкой (она же используется офлайн-бэктестом).
+install_in_memory_database()
 import database
+import bot.core as bot_core
 from bot import MartingaleGridBot  # Импортируем из нового пакета
 
 logging.basicConfig(
@@ -19,7 +25,12 @@ def create_mock_order_id():
 def run_ultimate_simulation():
     global virtual_market_balance
     print("\n" + "="*80 + "\n ЗАПУСК МОДУЛЬНОГО ТЕСТОВОГО КОМПЛЕКСА (БД + МАРТИНГЕЙЛ) \n" + "="*80)
-    
+
+    # Спецификации пары не запрашиваем у биржи: с фейковыми ключами pybit
+    # подписывает публичный запрос и уходит в ретраи ErrCode 10002. Лимиты
+    # рынка зададим вручную ниже (как в боевой конфигурации BTCUSDT).
+    bot_core.BotCore._load_symbol_rules = lambda self: None
+
     bot = MartingaleGridBot(
         api_key="sim_key_modular", 
         api_secret="sim_secret_modular", 
@@ -28,10 +39,11 @@ def run_ultimate_simulation():
     )
     
     # Подменяем методы на виртуальные заглушки
-    bot._load_symbol_rules = lambda: None
     bot.get_market_price = lambda: 80000.0
     bot.cancel_all_orders = lambda: logger.info("Заглушка API: Старые ордера очищены.")
     bot.get_wallet_balance_usdt = lambda: virtual_market_balance
+    # start_new_cycle() без аргумента читает снимок кошелька — тоже заглушка.
+    bot.get_usdt_wallet_snapshot = lambda: (virtual_market_balance, 0.0)
     
     def mock_place_order(side, qty, price=None, order_type="Limit", market_unit=None):
         o_id = create_mock_order_id()
@@ -46,6 +58,18 @@ def run_ultimate_simulation():
         return o_id
 
     bot.place_order_safe = mock_place_order
+
+    def mock_get_order_history(category=None, symbol=None, orderId=None, **kwargs):
+        """История ордера из mock-стакана: цена и объём исполнения без сети."""
+        order = mock_order_book.get(str(orderId))
+        if not order:
+            return {"result": {"list": []}}
+        price = float(order["price"])
+        amount = float(order["qty"])   # для Market BUY qty передан в USDT
+        return {"result": {"list": [{"avgPrice": str(price),
+                                     "cumExecQty": str(amount / price)}]}}
+
+    bot.session.get_order_history = mock_get_order_history
 
     bot.price_scale = 1
     bot.qty_scale = 6
@@ -68,6 +92,37 @@ def run_ultimate_simulation():
         print(" Модульная архитектура ядра и интеграция базы данных УСПЕШНО ПРОТЕСТИРОВАНЫ!")
     else:
         print(" Ошибка: Сетка ордеров не сформировалась в процессе теста.")
+
+    check_resolve_cycle_capital()
+
+
+def check_resolve_cycle_capital():
+    """Проверяет выбор капитала: кошелёк / панель / ошибка чтения / честный ноль."""
+    from types import SimpleNamespace
+    from web.background import resolve_cycle_capital
+
+    fake_wallet = SimpleNamespace(symbol="ETHUSDT",
+                                  get_usdt_wallet_snapshot=lambda: (130.0, 5.0))
+    state = {"use_wallet_balance": True, "gui_user_capital": 100.0, "clean_profit": 0.0}
+    capital, _ = resolve_cycle_capital(fake_wallet, state)
+    assert abs(capital - 125.0) < 1e-9, f"кошелёк: ожидали 125, получили {capital}"
+    assert abs(state["last_wallet_balance"] - 125.0) < 1e-9
+
+    state_manual = {"use_wallet_balance": False, "gui_user_capital": 100.0, "clean_profit": 0.0}
+    capital_manual, _ = resolve_cycle_capital(fake_wallet, state_manual)
+    assert abs(capital_manual - 100.0) < 1e-9, f"панель: ожидали 100, получили {capital_manual}"
+
+    fake_error = SimpleNamespace(symbol="ETHUSDT", get_usdt_wallet_snapshot=lambda: None)
+    state_error = {"use_wallet_balance": True, "gui_user_capital": 100.0, "clean_profit": 0.0}
+    capital_error, _ = resolve_cycle_capital(fake_error, state_error)
+    assert abs(capital_error - 100.0) < 1e-9, f"ошибка API: ожидали fallback 100, получили {capital_error}"
+
+    fake_zero = SimpleNamespace(symbol="ETHUSDT", get_usdt_wallet_snapshot=lambda: (0.0, 0.0))
+    state_zero = {"use_wallet_balance": True, "gui_user_capital": 100.0, "clean_profit": 0.0}
+    capital_zero, _ = resolve_cycle_capital(fake_zero, state_zero)
+    assert capital_zero == 0.0, f"честный ноль: ожидали 0 (без fallback), получили {capital_zero}"
+
+    print(" Проверка выбора капитала (кошелёк/панель/ошибка/ноль) ПРОЙДЕНА!")
 
 if __name__ == "__main__":
     run_ultimate_simulation()

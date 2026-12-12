@@ -46,9 +46,11 @@ def main():
     has_saved_state = bot.recover_state_from_exchange()
 
     if not has_saved_state:
-        wallet_balance = bot.get_wallet_balance_usdt()
-        if not bot.start_new_cycle(wallet_balance if wallet_balance > 0 else 10000.0):
-            logger.error("❌ Стартовый ордер не выставлен. Повторная попытка через 10 секунд...")
+        # Капитал берём с кошелька (None): внутри отменятся старые ордера и
+        # прочитается свободный USDT-баланс. Фантомный капитал 10000 USDT
+        # больше не подставляется — при пустом кошельке цикл не стартует.
+        if not bot.start_new_cycle():
+            logger.error("❌ Цикл не начат: проверьте USDT-баланс кошелька (минимум для сетки).")
     else:
         logger.info("Бот успешно подцепил старую сетку ордеров из биржи/БД и продолжает слежение.")
 
@@ -68,10 +70,12 @@ def main():
     try:
         while True:
             if not bot.is_cycle_active:
-                wallet_balance = bot.get_wallet_balance_usdt()
-                if not bot.start_new_cycle(wallet_balance if wallet_balance > 0 else 10000.0):
+                # start_new_cycle() без аргумента читает свободный USDT с кошелька
+                # после отмены старых ордеров — так подхватываются пополнения.
+                if not bot.start_new_cycle():
                     # Стартовый ордер не встал — не крутим цикл вхолостую, даём паузу.
-                    logger.error("❌ Цикл не начат. Повторная попытка через 10 секунд...")
+                    logger.error("❌ Цикл не начат: проверьте USDT-баланс кошелька. "
+                                 "Повторная попытка через 10 секунд...")
                     time.sleep(10)
             time.sleep(1)
     except KeyboardInterrupt:

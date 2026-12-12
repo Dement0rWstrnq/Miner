@@ -2,6 +2,7 @@ import time
 import math
 import logging
 import database
+import notifications
 
 logger = logging.getLogger("MartingaleWSBot")
 
@@ -126,9 +127,14 @@ class BotCycles:
             logger.error(f"Ошибка выставления страховочного BUY: {e}")
             return None
 
-    def start_new_cycle(self, calculated_balance=10000.0):
+    def start_new_cycle(self, calculated_balance=None):
         """
         Старт нового торгового цикла: первая рыночная покупка + сетка продаж + страховка.
+
+        calculated_balance=None — взять свободный USDT с кошелька Bybit ПОСЛЕ
+        отмены старых ордеров (так ежемесячные пополнения подхватываются на
+        старте каждого нового цикла). Явное число передают панель (ручной
+        капитал) и офлайн-бэктест.
 
         Возвращает True, если цикл реально начат (стартовый ордер выставлен),
         и False, если стартовую покупку выставить не удалось. Паузу между
@@ -140,7 +146,33 @@ class BotCycles:
         self.active_sell_orders = []
         self.next_buy_order_id = None
         self.order_purchase_prices = {}
+
+        # Капитал цикла: явное значение либо свободный USDT с кошелька.
+        if calculated_balance is None:
+            snapshot = self.get_usdt_wallet_snapshot()
+            if snapshot is None:
+                logger.error("❌ Не удалось прочитать USDT-баланс кошелька. Повтор попытки позже.")
+                return False
+            wallet_balance, locked = snapshot
+            calculated_balance = max(wallet_balance - locked, 0.0)
+            logger.info(f"💰 Капитал с кошелька: {calculated_balance:.2f} USDT "
+                        f"(walletBalance {wallet_balance:.2f}, locked {locked:.2f})")
+
         self.total_balance = float(calculated_balance)
+        logger.info(f"💰 Капитал нового цикла: {self.total_balance:.2f} USDT "
+                    f"({self.environment_label})")
+
+        # Порог стратегии: 4 продажи по ~5% капитала должны проходить
+        # минимальный ордер биржи. Иначе round_qty «дотянет» каждую продажу до
+        # min_notional и сетка станет несбалансированной (продаст больше ETH,
+        # чем куплено). Для ETHUSDT (minOrderAmt=5) это ~100 USDT.
+        min_cycle_capital = self.min_notional * 20
+        if self.total_balance < min_cycle_capital:
+            logger.error(f"❌ Недостаточно капитала: {self.total_balance:.2f} USDT < "
+                         f"{min_cycle_capital:.2f} USDT — минимум для сетки на {self.symbol}.")
+            self.is_cycle_active = False
+            return False
+
         # Сбрасываем цену старта, иначе новый цикл унаследует её из прошлого
         # и выставит сетку продаж по устаревшим ценам (биржа их отклонит).
         self.start_price = 0.0
@@ -205,7 +237,7 @@ class BotCycles:
                 database.add_active_order(s_id, self.symbol, "Sell", self.start_price, sell_part_qty, order_price=sell_price)
 
         # Фиксируем бюджет страховочной закупки — от него будет расти
-        # мартингейл-объем при каждом исполнении Buy (×1.2).
+        # мартингейл-объем при каждом исполнении Buy (×1.1).
         target_buy_budget = self.total_balance * 0.05
         if target_buy_budget < self.min_notional:
             target_buy_budget = self.min_notional + 0.1
@@ -218,4 +250,12 @@ class BotCycles:
 
         self.start_time = time.time()  # Фиксируем точное время старта
         self.is_cycle_active = True
+
+        # Уведомление в Telegram о старте/перезапуске цикла (асинхронно).
+        self.cycle_count += 1
+        notifications.notify_cycle_started(
+            self,
+            restart=self.cycle_count > 1,
+            reason="все продажи закрыты" if self.cycle_count > 1 else "старт бота"
+        )
         return True

@@ -1,5 +1,6 @@
 import logging
 import database
+import notifications
 
 logger = logging.getLogger("MartingaleWSBot")
 
@@ -10,7 +11,7 @@ class BotWebSocket:
 
         # Синхронизация с фоновым аудитом: WS-поток и поток аудита не должны
         # обрабатывать одно и то же исполнение параллельно (иначе дубли ордеров
-        # и «двойной» мартингейл ×1.2 ×1.2).
+        # и «двойной» мартингейл ×1.1 ×1.1).
         with self.lock:
             self._handle_ws_message_locked(message)
 
@@ -62,13 +63,18 @@ class BotWebSocket:
                     if status == "Filled":
                         database.remove_active_order(order_id)
                         
-                        # Увеличиваем мартингейл-коэффициент объема (х1.2)
-                        self.current_buy_budget *= 1.2
+                        # Увеличиваем мартингейл-коэффициент объема (х1.1)
+                        self.current_buy_budget *= 1.1
                         # Правило A: следующий BUY — на 0.9% ниже цены только что исполненной покупки
                         self.last_buy_price = exec_price
                         # Выставляем страховку через надёжный помощник: он сам
                         # логирует ошибку и защищает от отклонения биржей.
                         self.place_insurance_buy()
+
+                        # Уведомление в Telegram об исполнении покупки (асинхронно).
+                        notifications.notify_buy_filled(
+                            self, exec_price, exec_qty, source="WebSocket"
+                        )
                 
                 # 2. ОБРАБОТКА ИСПОЛНЕНИЯ ТЕЙК-ПРОФИТОВ (ПРОДАЖА)
                 elif side == "Sell" and order_id in self.active_sell_orders:
@@ -85,14 +91,22 @@ class BotWebSocket:
                             self.total_profit += trade_profit
                             database.save_trade(order_id, self.symbol, "Sell", exec_price, exec_qty, exec_fee, trade_profit)
                             logger.info(f"💰 Фиксация профита! Ордер {order_id} закрыт. Чистая прибыль: +{trade_profit:.4f} USDT")
-                        
+
+                        # Уведомление в Telegram об исполнении продажи (асинхронно).
+                        notifications.notify_sell_filled(
+                            self, exec_price, exec_qty, trade_profit,
+                            purchase_price=purchase_price, source="WebSocket"
+                        )
+
                         if len(self.active_sell_orders) == 0:
                             logger.info("🎯 ВСЕ ОРДЕРА НА ПРОДАЖУ УСПЕШНО ИСПОЛНЕНЫ! Запуск нового чистого цикла.")
                             database.clear_active_grid(self.symbol)
                             self.is_cycle_active = False
-                            
-                            available_usdt = self.get_wallet_balance_usdt()
-                            self.start_new_cycle(available_usdt)
+
+                            # Капитал нового цикла берём с кошелька (None): старые
+                            # ордера будут отменены внутри start_new_cycle, после
+                            # чего locked-суммы освободятся и баланс будет честным.
+                            self.start_new_cycle()
 
             elif status == "Cancelled":
                 database.remove_active_order(order_id)

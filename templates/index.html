@@ -21,6 +21,8 @@
         .btn-start:hover { background-color: #27ae60; }
         .btn-stop { background-color: #e74c3c; }
         .btn-stop:hover { background-color: #c0392b; }
+        .btn-balance { background-color: #3498db; padding: 8px 12px; font-size: 12px; margin-top: 8px; }
+        .btn-balance:hover { background-color: #2980b9; }
         .grid-dashboard { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; margin-bottom: 20px; }
         .card { background: #fff; padding: 20px; border-radius: 8px; box-shadow: 0 4px 6px rgba(0,0,0,0.05); border: 1px solid #eef; }
         .profit-value { font-size: 28px; font-weight: bold; color: #2ecc71; margin-top: 10px; }
@@ -81,7 +83,15 @@
                 </div>
                 <div class="form-group">
                     <label>Капитал торговли (USDT)</label>
-                    <input type="number" id="total_balance" name="total_balance" value="100.00" step="0.01" required>
+                    <input type="number" id="total_balance" name="total_balance" value="100.00" step="0.01"
+                           title="Используется только в ручном режиме (без галочки «с кошелька»)">
+                    <!-- hidden 0 + чекбокс 1: форма всегда отправляет флаг, даже когда галочка снята -->
+                    <input type="hidden" name="use_wallet_balance" value="0">
+                    <label style="display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 500; color: #333; margin-top: 6px;">
+                        <input type="checkbox" id="use_wallet_balance" name="use_wallet_balance" value="1" checked style="width: auto; padding: 0; border: none;">
+                        💰 Брать баланс с кошелька Bybit
+                    </label>
+                    <button type="button" class="btn btn-balance" onclick="fetchWalletBalance()">🔄 Узнать баланс</button>
                 </div>
                 <div class="form-group">
                     <label>Контур Bybit</label>
@@ -92,6 +102,16 @@
                         <input type="checkbox" id="demo_mode" name="demo_mode" value="1" style="width: auto;">
                         🧪 Демо-режим (demo trading)
                     </label>
+                </div>
+                <div class="form-group">
+                    <label>Telegram Bot Token (уведомления)</label>
+                    <input type="text" id="telegram_token" name="telegram_token" autocomplete="off"
+                           placeholder="123456789:AA... (пусто — из переменной окружения)">
+                </div>
+                <div class="form-group">
+                    <label>Telegram Chat ID</label>
+                    <input type="text" id="telegram_chat_id" name="telegram_chat_id" autocomplete="off"
+                           placeholder="Например: 123456789 (пусто — из переменной окружения)">
                 </div>
             </div>
             <div class="btn-group">
@@ -446,6 +466,20 @@
         if (localStorage.getItem("bybit_demo_mode") === "1") {
             document.getElementById("demo_mode").checked = true;
         }
+        // Режим капитала: по умолчанию берём баланс с кошелька.
+        if (localStorage.getItem("bybit_use_wallet") === "0") {
+            document.getElementById("use_wallet_balance").checked = false;
+        }
+        // Реквизиты Telegram для уведомлений (кэшируем, как и API-ключи).
+        var savedTgToken = localStorage.getItem("telegram_bot_token");
+        var savedTgChat = localStorage.getItem("telegram_chat_id");
+        if (savedTgToken) document.getElementById("telegram_token").value = savedTgToken;
+        if (savedTgChat) document.getElementById("telegram_chat_id").value = savedTgChat;
+        setWalletModeUI();
+        document.getElementById("use_wallet_balance").addEventListener("change", function() {
+            localStorage.setItem("bybit_use_wallet", this.checked ? "1" : "0");
+            setWalletModeUI();
+        });
 
         // График: инициализация, привязка контролов и первая загрузка свечей.
         initChart();
@@ -455,6 +489,37 @@
         setInterval(function() { loadChartCandles(false); }, 4000);
     });
 
+    // Галочка «брать с кошелька»: поле капитала остаётся запасным вариантом
+    // (если баланс не прочитался), поэтому делаем его readOnly, а не disabled.
+    function setWalletModeUI() {
+        var useWallet = document.getElementById("use_wallet_balance").checked;
+        var capitalInput = document.getElementById("total_balance");
+        capitalInput.readOnly = useWallet;
+        capitalInput.style.backgroundColor = useWallet ? "#f1f3f5" : "#fff";
+        capitalInput.title = useWallet
+            ? "Капитал берётся с кошелька Bybit; поле — запасной вариант, если баланс не прочитался"
+            : "Капитал торговли из поля (ручной режим)";
+    }
+
+    function fetchWalletBalance() {
+        var form = document.getElementById("bot-control-form");
+        var formData = new FormData(form);
+        fetch('/balance', { method: 'POST', body: formData })
+        .then(function(res) { return res.json().then(function(data) { return { ok: res.ok, data: data }; }); })
+        .then(function(result) {
+            var data = result.data;
+            if (!result.ok || data.error) {
+                alert("Не удалось получить баланс: " + (data.error || "неизвестная ошибка"));
+                return;
+            }
+            document.getElementById("total_balance").value = data.free.toFixed(2);
+            alert("USDT на кошельке: " + data.balance.toFixed(2) +
+                  "\nСвободно: " + data.free.toFixed(2) +
+                  "\nВ открытых ордерах: " + data.locked.toFixed(2));
+        })
+        .catch(function(err) { alert("Ошибка запроса баланса: " + err); });
+    }
+
     function sendStartSignal() {
         var form = document.getElementById('bot-control-form');
         var apiKey = document.getElementById('api_key').value;
@@ -463,6 +528,9 @@
         localStorage.setItem("bybit_api_key", apiKey);
         localStorage.setItem("bybit_api_secret", apiSecret);
         localStorage.setItem("bybit_demo_mode", document.getElementById("demo_mode").checked ? "1" : "0");
+        localStorage.setItem("bybit_use_wallet", document.getElementById("use_wallet_balance").checked ? "1" : "0");
+        localStorage.setItem("telegram_bot_token", document.getElementById("telegram_token").value);
+        localStorage.setItem("telegram_chat_id", document.getElementById("telegram_chat_id").value);
 
         var formData = new FormData(form);
         fetch('/start', { method: 'POST', body: formData })
