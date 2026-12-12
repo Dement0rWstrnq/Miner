@@ -1,0 +1,28 @@
+# Боевой запуск на Ubuntu VM: панель бота + MongoDB в одной сети.
+#   docker compose up -d --build
+# Секреты и настройки — в файле .env (скопируйте из .env.example).
+services:
+  mongo:
+    image: mongo:7
+    restart: unless-stopped
+    volumes:
+      - mongo_data:/data/db
+    # Порт наружу НЕ публикуем: база доступна только приложению внутри сети compose.
+    expose:
+      - "27017"
+
+  app:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      - mongo
+    env_file:
+      - .env
+    environment:
+      # Внутри контейнера MongoDB доступна по имени сервиса, а не localhost.
+      MONGO_URI: mongodb://mongo:27017/
+    ports:
+      - "5000:5000"
+
+volumes:
+  mongo_data:

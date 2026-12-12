@@ -1,11 +1,15 @@
+import os
 import logging
 from pymongo import MongoClient
 from datetime import datetime, timezone
 
 logger = logging.getLogger("MartingaleWSBot")
 
-# Подключение к MongoDB
-client = MongoClient("mongodb://localhost:27017/")
+# Подключение к MongoDB. В Docker/на сервере адрес задаётся переменной окружения
+# MONGO_URI (например, mongodb://mongo:27017/), локально — localhost по умолчанию.
+MONGO_URI = os.environ.get("MONGO_URI", "mongodb://localhost:27017/")
+client = MongoClient(MONGO_URI)
+
 db = client["martingale_bot_db"]
 
 trades_collection = db["trades"]
